@@ -30,6 +30,9 @@ Two modes (combinable):
       Everything else is stream-copied. Combine with -r to also drop
       the non-English tracks; without -r all tracks are kept and only
       the main audio is re-encoded.
+      The track is marked, and copied as it is if the file comes by
+      again: a second boost would flatten the sound further. --force
+      does it anyway.
 
   -x  HEVC mode
       Re-encode the main video track to HEVC, but only when it is
@@ -44,20 +47,19 @@ Usage:
   tvprep.py -ra movie.mkv          # both
   tvprep.py -rax movie.mkv         # all three
   tvprep.py -r -o outdir/ *.mkv    # write to a directory
-  tvprep.py -rai movie.mkv         # replace the original in place
   tvprep.py -r --dry-run movie.mkv # print the ffmpeg command, don't run
 
 Output: <name>.tv.<ext> next to the input (or in -o DIR), same
-container as the input. Existing outputs are skipped unless --force.
-Inputs are never modified, unless -i/--in-place is given: then the
-result replaces the original.
+container as the input. Existing outputs are skipped unless --force,
+and so are inputs that are such outputs themselves (*.tv.mkv), so
+running it on *.mkv again only does the new files.
+Inputs are never modified.
 
 Results are written to a hidden temp file next to the output and get
 their name only when ffmpeg has finished, so an interrupted run leaves
 nothing that looks complete. If parts of the input are missing from
-the result (undecodable audio, a half-finished download), -i keeps
-the original; without -i the result is kept, with a warning and exit
-status 1.
+the result (undecodable audio, a half-finished download), it is kept,
+with a warning and exit status 1.
 """
 
 import argparse
@@ -90,7 +92,15 @@ LENGTH_TOLERANCE = 2.0
 
 def probe(path: Path) -> list[dict]:
     out = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_streams", str(path)],
+        [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            media(path),
+        ],
         capture_output=True,
         text=True,
         check=True,
@@ -98,8 +108,16 @@ def probe(path: Path) -> list[dict]:
     return json.loads(out.stdout).get("streams", [])
 
 
+def media(path: Path) -> str:
+    """The path as ffmpeg takes it. Without file:, "Mission: x.mkv"
+    is an address with an unknown protocol, "-x.mkv" an option."""
+    return f"file:{path}"
+
+
 def lang(stream: dict) -> str:
-    return (stream.get("tags", {}).get("language") or "").strip().lower()
+    """Language without the region: en for en-US."""
+    tag = (stream.get("tags", {}).get("language") or "").strip().lower()
+    return re.split("[-_]", tag)[0]
 
 
 def is_default(stream: dict) -> bool:
@@ -289,6 +307,14 @@ def audio_decoder(stream: dict) -> list[str]:
 # the mix the voices sit.
 TARGET_LUFS = -14.0
 TARGET_TP = -1.5  # dBTP ceiling
+# Marks a track that has been through this. A handler name, because
+# that survives in MP4, and in Matroska like any other tag.
+BOOSTED = "tvprep voice boost"
+
+
+def is_boosted(stream: dict) -> bool:
+    tags = {k.lower(): v for k, v in stream.get("tags", {}).items()}
+    return tags.get("handler_name") == BOOSTED
 
 
 def voice_chain(stream: dict) -> str:
@@ -309,6 +335,12 @@ def voice_chain(stream: dict) -> str:
         downmix = "anull"
     return ",".join(
         [
+            # Lossless tracks (TrueHD, DTS-HD, FLAC) decode to integers,
+            # and swresample scales an integer downmix down so that it
+            # cannot clip. The compressor's threshold is absolute, so it
+            # then hardly did anything: 3 dB quieter than the same film
+            # in AC-3, and without most of the boost.
+            "aformat=sample_fmts=fltp",
             downmix,
             "highpass=f=70",  # rumble out
             "equalizer=f=2500:width_type=o:width=1.5:g=4.5",  # presence
@@ -341,7 +373,7 @@ def probe_duration(path: Path) -> float:
             "format=duration",
             "-of",
             "csv=p=0",
-            str(path),
+            media(path),
         ],
         capture_output=True,
         text=True,
@@ -355,13 +387,15 @@ def probe_duration(path: Path) -> float:
 def track_length(stream: dict) -> float | None:
     """Length of one track in seconds, if the container records it.
     MP4 does for every track. Matroska has it in a DURATION tag,
-    which mkvmerge and MakeMKV call DURATION-eng or the like."""
+    which mkvmerge and MakeMKV call DURATION-eng or the like. ffmpeg
+    copies those and adds its own DURATION, the only true one then."""
     try:
         if "duration" in stream:
             return float(stream["duration"])
-        for key, value in stream.get("tags", {}).items():
-            if key.upper().split("-")[0] == "DURATION":
-                h, m, sec = value.split(":")
+        tags = {k.upper(): v for k, v in stream.get("tags", {}).items()}
+        for key in sorted(tags):  # DURATION before DURATION-eng
+            if key.split("-")[0] == "DURATION":
+                h, m, sec = tags[key].split(":")
                 return int(h) * 3600 + int(m) * 60 + float(sec)
     except ValueError:
         pass
@@ -408,7 +442,11 @@ def run_ffmpeg(cmd: list[str], label: str, duration: float) -> tuple[int, str]:
     shown. Progress comes from -progress pipe:1 (out_time_us)."""
     cmd = [cmd[0], "-nostats", "-progress", "pipe:1"] + cmd[1:]
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",  # titles in old files are not always UTF-8
     )
     stderr_lines: list[str] = []
 
@@ -514,7 +552,7 @@ def measure_loudness(src: Path, stream: dict, duration: float) -> dict | None:
         "-nostdin",
         *audio_decoder(stream),
         "-i",
-        str(src),
+        media(src),
         "-map",
         f"0:{stream['index']}",
         "-af",
@@ -575,7 +613,7 @@ def build_cmd(
         ]
     if aac and main_audio is not None and main_audio in keep:
         cmd += audio_decoder(main_audio)
-    cmd += ["-i", str(src)]
+    cmd += ["-i", media(src)]
     for s in keep:
         cmd += ["-map", f"0:{s['index']}"]
     cmd += ["-c", "copy"]
@@ -600,6 +638,8 @@ def build_cmd(
             "2",
             f"-ar:{out_idx}",
             "48000",
+            f"-metadata:s:{out_idx}",
+            f"handler_name={BOOSTED}",
         ]
     if x264 and needs_reencode(main_video) and main_video in keep:
         out_idx = keep.index(main_video)
@@ -617,7 +657,7 @@ def build_cmd(
             f"-pix_fmt:{out_idx}",
             "p010le" if is_10bit(main_video) else "yuv420p",
         ]
-    cmd += ["-map_metadata", "0", str(dst)]
+    cmd += ["-map_metadata", "0", media(dst)]
     return cmd
 
 
@@ -645,14 +685,14 @@ def process(src: Path, args: argparse.Namespace) -> bool:
     if not src.is_file():
         print(f"!! not a file: {src}", file=sys.stderr)
         return False
-    if args.in_place:
-        dst_dir, dst = src.parent, src
-    else:
-        dst_dir = Path(args.output) if args.output else src.parent
-        dst = dst_dir / f"{src.stem}.tv{src.suffix}"
-        if dst.exists() and not args.force and not args.dry_run:
-            print(f"-- skip (exists): {dst}")
-            return True
+    if src.stem.endswith(".tv"):
+        print(f"-- skip (made by tvprep): {src}")
+        return True
+    dst_dir = Path(args.output) if args.output else src.parent
+    dst = dst_dir / f"{src.stem}.tv{src.suffix}"
+    if dst.exists() and not args.force and not args.dry_run:
+        print(f"-- skip (exists): {dst}")
+        return True
 
     try:
         streams = probe(src)
@@ -664,13 +704,20 @@ def process(src: Path, args: argparse.Namespace) -> bool:
         print(f"!! no usable streams: {src}", file=sys.stderr)
         return False
 
-    if args.aac and main_audio is not None and aac_encoder() is None:
+    aac = args.aac and main_audio is not None
+    # Any track, not only the main one: boosted, it is stereo, and
+    # another English track may now have more channels.
+    if aac and any(map(is_boosted, keep)) and not args.force:
+        print(f"   audio already has the voice boost, copied: {src.name}")
+        aac = False
+    hevc = args.x264 and needs_reencode(main_video)
+    if aac and aac_encoder() is None:
         print(
             f"!! no aac_at encoder available for {src.name}; -a needs macOS",
             file=sys.stderr,
         )
         return False
-    if args.x264 and needs_reencode(main_video) and video_encoder(main_video) is None:
+    if hevc and video_encoder(main_video) is None:
         print(
             f"!! no hevc_videotoolbox encoder available for {src.name}; -x needs macOS",
             file=sys.stderr,
@@ -678,7 +725,7 @@ def process(src: Path, args: argparse.Namespace) -> bool:
         return False
     duration = probe_duration(src)
     stats = None
-    if args.aac and main_audio is not None and not args.dry_run:
+    if aac and not args.dry_run:
         stats = measure_loudness(src, main_audio, duration)
         if stats:
             print(
@@ -687,10 +734,9 @@ def process(src: Path, args: argparse.Namespace) -> bool:
             )
         else:
             print("   measurement failed, single-pass loudnorm (slow)")
-    label = (
-        f"{src.name}  (in place)" if args.in_place else f"{src.name}  ->  {dst.name}"
+    print(
+        f"{src.name}  ->  {dst.name}   [{describe(keep, main_audio, aac, main_video, args.x264)}]"
     )
-    print(f"{label}   [{describe(keep, main_audio, args.aac, main_video, args.x264)}]")
 
     def command(output: Path) -> list[str]:
         return build_cmd(
@@ -698,7 +744,7 @@ def process(src: Path, args: argparse.Namespace) -> bool:
             output,
             keep,
             main_audio,
-            aac=args.aac,
+            aac=aac,
             stats=stats,
             main_video=main_video,
             x264=args.x264,
@@ -713,8 +759,15 @@ def process(src: Path, args: argparse.Namespace) -> bool:
     )
     os.close(fd)
     work = Path(tmp)
+    label = (
+        "pass 2/2 encoding "
+        if aac
+        else "encoding          "
+        if hevc
+        else "remuxing          "
+    )
     try:
-        return encode(src, dst, work, command(work), keep, args, duration, main_video)
+        return encode(src, dst, work, command(work), keep, label, duration)
     finally:
         # Gone already if it was renamed. Otherwise it is incomplete:
         # ffmpeg failed, or Ctrl+C.
@@ -727,18 +780,10 @@ def encode(
     work: Path,
     cmd: list[str],
     keep: list[dict],
-    args: argparse.Namespace,
+    label: str,
     duration: float,
-    main_video: dict | None,
 ) -> bool:
     """Run ffmpeg into `work`, and rename that to `dst` if it is good."""
-    label = (
-        "pass 2/2 encoding "
-        if args.aac
-        else "encoding          "
-        if (args.x264 and needs_reencode(main_video))
-        else "remuxing          "
-    )
     rc, stderr = run_ffmpeg(cmd, label, duration)
     if rc not in (0, ERROR_RATE_EXCEEDED):
         print(f"!! ffmpeg failed ({rc}): {src}", file=sys.stderr)
@@ -751,19 +796,10 @@ def encode(
         return False
     if rc == ERROR_RATE_EXCEEDED:
         missing.append("ffmpeg could not decode all of it")
-    if missing and args.in_place:
-        print(
-            f"!! incomplete result ({', '.join(missing)}), original kept: {src}",
-            file=sys.stderr,
-        )
-        return False
-    if args.in_place:
-        shutil.copymode(src, work)
-    else:
-        # mkstemp makes it readable for the owner only.
-        umask = os.umask(0)
-        os.umask(umask)
-        work.chmod(0o666 & ~umask)
+    # mkstemp makes it readable for the owner only.
+    umask = os.umask(0)
+    os.umask(umask)
+    work.chmod(0o666 & ~umask)
     os.replace(work, dst)  # atomic, same directory/filesystem
     if missing:
         print(
@@ -798,14 +834,12 @@ def main() -> int:
         dest="x264",
         help="re-encode AV1 video to HEVC (hevc_videotoolbox)",
     )
-    p.add_argument(
-        "-i",
-        "--in-place",
-        action="store_true",
-        help="replace the original file (atomic swap on success)",
-    )
     p.add_argument("-o", "--output", metavar="DIR", help="output directory")
-    p.add_argument("--force", action="store_true", help="overwrite outputs")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite outputs, and redo the voice boost",
+    )
     p.add_argument(
         "--dry-run",
         action="store_true",
@@ -816,8 +850,6 @@ def main() -> int:
 
     if not (args.remux or args.aac or args.x264):
         p.error("pick a mode: -r (remux), -a (AAC), -x (HEVC), or combine")
-    if args.in_place and args.output:
-        p.error("-i/--in-place and -o/--output are mutually exclusive")
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"!! {tool} not found in PATH", file=sys.stderr)

@@ -5,7 +5,7 @@
 # ///
 """tvprep.py — prepare mp4/mkv files for a dumb Samsung TV.
 
-Two modes (combinable):
+Three modes (combinable):
 
   -r  remux mode
       Stream-copy, but drop non-English audio/subtitle tracks — unless
@@ -68,9 +68,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-import sys
 from pathlib import Path
 
 ENGLISH = {"eng", "en", "english"}
@@ -230,7 +230,10 @@ def select(
 
 def has_encoder(name: str) -> bool:
     out = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout
     return f" {name} " in out
 
@@ -319,7 +322,6 @@ def is_boosted(stream: dict) -> bool:
 
 def voice_chain(stream: dict) -> str:
     """Filter chain (without loudnorm) -> stereo, dialogue forward."""
-    layout = (stream.get("channel_layout") or "").lower()
     channels = stream.get("channels", 2)
     if channels > 2:
         # swresample downmix with centre mix level raised from the
@@ -333,33 +335,31 @@ def voice_chain(stream: dict) -> str:
         downmix = "pan=stereo|c0=c0|c1=c0"
     else:
         downmix = "anull"
-    return ",".join(
-        [
-            # Lossless tracks (TrueHD, DTS-HD, FLAC) decode to integers,
-            # and swresample scales an integer downmix down so that it
-            # cannot clip. The compressor's threshold is absolute, so it
-            # then hardly did anything: 3 dB quieter than the same film
-            # in AC-3, and without most of the boost.
-            "aformat=sample_fmts=fltp",
-            downmix,
-            "highpass=f=70",  # rumble out
-            "equalizer=f=2500:width_type=o:width=1.5:g=4.5",  # presence
-            "equalizer=f=400:width_type=o:width=1:g=-2",  # mud out
-            # Firmer than broadcast-gentle: lower threshold, 4:1, more
-            # makeup, so whispered dialogue rises toward the loud parts
-            # instead of hiding under them (Prime Dialogue Boost envy).
-            "acompressor=threshold=0.08:ratio=4:attack=5:release=200:makeup=1.8",
-            # Dynamic normalization over 300 ms frames: lifts quiet
-            # passages (background/off-centre dialogue) toward the rest,
-            # max +12 dB, peak capped 0.9. This is the part that helps
-            # voices the centre weighting cannot reach.
-            "dynaudnorm=f=300:g=15:p=0.9:m=4",
-            # aac_at (AudioToolbox) only accepts up to 48 kHz; DTS-HD MA /
-            # TrueHD / FLAC sources can be 96/192 kHz. Pin the chain output
-            # to 48 kHz so the encoder never sees a rate it rejects
-            # (build_cmd also sets -ar 48000 as belt and braces).
-            "aresample=48000",
-        ]
+    return (
+        # Lossless tracks (TrueHD, DTS-HD, FLAC) decode to integers,
+        # and swresample scales an integer downmix down so that it
+        # cannot clip. The compressor's threshold is absolute, so it
+        # then hardly did anything: 3 dB quieter than the same film
+        # in AC-3, and without most of the boost.
+        "aformat=sample_fmts=fltp,"
+        f"{downmix},"
+        "highpass=f=70,"  # rumble out
+        "equalizer=f=2500:width_type=o:width=1.5:g=4.5,"  # presence
+        "equalizer=f=400:width_type=o:width=1:g=-2,"  # mud out
+        # Firmer than broadcast-gentle: lower threshold, 4:1, more
+        # makeup, so whispered dialogue rises toward the loud parts
+        # instead of hiding under them (Prime Dialogue Boost envy).
+        "acompressor=threshold=0.08:ratio=4:attack=5:release=200:makeup=1.8,"
+        # Dynamic normalization over 300 ms frames: lifts quiet
+        # passages (background/off-centre dialogue) toward the rest,
+        # max +12 dB, peak capped 0.9. This is the part that helps
+        # voices the centre weighting cannot reach.
+        "dynaudnorm=f=300:g=15:p=0.9:m=4,"
+        # aac_at (AudioToolbox) only accepts up to 48 kHz; DTS-HD MA /
+        # TrueHD / FLAC sources can be 96/192 kHz. Pin the chain output
+        # to 48 kHz so the encoder never sees a rate it rejects
+        # (build_cmd also sets -ar 48000 as belt and braces).
+        "aresample=48000"
     )
 
 
@@ -377,6 +377,7 @@ def probe_duration(path: Path) -> float:
         ],
         capture_output=True,
         text=True,
+        check=False,  # no length is no reason to stop
     )
     try:
         return float(out.stdout.strip())
@@ -452,8 +453,7 @@ def run_ffmpeg(cmd: list[str], label: str, duration: float) -> tuple[int, str]:
 
     def drain_stderr() -> None:
         assert proc.stderr is not None
-        for line in proc.stderr:
-            stderr_lines.append(line)
+        stderr_lines.extend(proc.stderr)
 
     import threading
 
@@ -856,11 +856,12 @@ def main() -> int:
             return 2
 
     try:
-        ok = all([process(f, args) for f in args.files])
+        # A list, so that one bad file does not stop the rest.
+        results = [process(f, args) for f in args.files]
     except KeyboardInterrupt:
         print("\n!! interrupted, nothing half-finished left behind", file=sys.stderr)
         return 130
-    return 0 if ok else 1
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":

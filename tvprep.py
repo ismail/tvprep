@@ -50,8 +50,14 @@ Usage:
 Output: <name>.tv.<ext> next to the input (or in -o DIR), same
 container as the input. Existing outputs are skipped unless --force.
 Inputs are never modified, unless -i/--in-place is given: then the
-result is written to a temp file in the same directory and atomically
-swapped over the original only after ffmpeg succeeds.
+result replaces the original.
+
+Results are written to a hidden temp file next to the output and get
+their name only when ffmpeg has finished, so an interrupted run leaves
+nothing that looks complete. If parts of the input are missing from
+the result (undecodable audio, a half-finished download), -i keeps
+the original; without -i the result is kept, with a warning and exit
+status 1.
 """
 
 import argparse
@@ -69,6 +75,17 @@ ENGLISH = {"eng", "en", "english"}
 # ffprobe reports these for tracks with no real language tag
 # (MP4/MakeMKV write "und"); they count as untagged.
 UNTAGGED = {"", "und", "zxx", "mis"}
+
+# Share of frames that may fail to decode before the result counts as
+# incomplete: about 1.5 seconds of a two-hour film. ffmpeg's own limit
+# is two thirds, so it calls a file with a quarter of its audio
+# missing a success.
+MAX_ERROR_RATE = "0.0002"
+# ffmpeg's exit status when that limit is exceeded. The output is
+# finished and playable, but has holes.
+ERROR_RATE_EXCEEDED = 69
+# How much shorter than its source a track may be, in seconds.
+LENGTH_TOLERANCE = 2.0
 
 
 def probe(path: Path) -> list[dict]:
@@ -232,9 +249,11 @@ def video_encoder(stream: dict) -> tuple[str, list[str]] | None:
 
 def video_filter(stream: dict) -> str:
     """Preserve bit depth and colour: 10-bit/HDR sources stay
-    10-bit (p010le) for the HDR10+ TV; 8-bit stays yuv420p.
+    10-bit (p010le) for the HDR10+ TV; 8-bit stays 8-bit. These
+    are the formats VideoToolbox decodes to, and hwdownload offers
+    no others: asking it for yuv420p fails.
     No tonemapping, no zscale needed."""
-    fmt = "p010le" if is_10bit(stream) else "yuv420p"
+    fmt = "p010le" if is_10bit(stream) else "nv12"
     return f"hwdownload,format={fmt}"
 
 
@@ -244,6 +263,16 @@ def aac_encoder() -> tuple[str, list[str]] | None:
     if has_encoder("aac_at"):
         return "aac_at", ["-aac_at_mode", "vbr", "-q:a", "0"]
     return None
+
+
+def audio_decoder(stream: dict) -> list[str]:
+    """Input options for decoding the main audio. ffmpeg's own AAC
+    decoder drops frames of xHE-AAC, up to a quarter of a file;
+    macOS's decodes all of it. Only for xHE-AAC: it gets HE-AAC
+    wrong (half the sample rate)."""
+    if stream.get("codec_name") == "aac" and stream.get("profile") == "xHE-AAC":
+        return [f"-c:{stream['index']}", "aac_at"]
+    return []
 
 
 # --- Voice boost -------------------------------------------------------
@@ -323,6 +352,48 @@ def probe_duration(path: Path) -> float:
         return 0.0
 
 
+def track_length(stream: dict) -> float | None:
+    """Length of one track in seconds, if the container records it.
+    MP4 does for every track. Matroska has it in a DURATION tag,
+    which mkvmerge and MakeMKV call DURATION-eng or the like."""
+    try:
+        if "duration" in stream:
+            return float(stream["duration"])
+        for key, value in stream.get("tags", {}).items():
+            if key.upper().split("-")[0] == "DURATION":
+                h, m, sec = value.split(":")
+                return int(h) * 3600 + int(m) * 60 + float(sec)
+    except ValueError:
+        pass
+    return None
+
+
+def missing_parts(src: Path, dst: Path, keep: list[dict]) -> list[str]:
+    """What the result lacks compared with the source: tracks, or the
+    end of one. Compares the lengths the two containers state, so a
+    source that was cut off, and states more than it has, is noticed."""
+    result = probe(dst)
+    if len(result) < len(keep):
+        return [f"{len(keep) - len(result)} track(s) missing"]
+    missing = []
+    compared = False
+    for before, after in zip(keep, result):
+        if before["codec_type"] not in ("video", "audio"):
+            continue
+        a, b = track_length(before), track_length(after)
+        if a is None or b is None:
+            continue
+        compared = True
+        if a - b > LENGTH_TOLERANCE:
+            missing.append(f"{before['codec_type']} {_fmt_time(a)} -> {_fmt_time(b)}")
+    if not compared:
+        # No track says how long it is, only the file as a whole does.
+        a, b = probe_duration(src), probe_duration(dst)
+        if a - b > LENGTH_TOLERANCE:
+            missing.append(f"length {_fmt_time(a)} -> {_fmt_time(b)}")
+    return missing
+
+
 def _fmt_time(seconds: float) -> str:
     seconds = max(0, int(seconds))
     h, rem = divmod(seconds, 3600)
@@ -350,6 +421,19 @@ def run_ffmpeg(cmd: list[str], label: str, duration: float) -> tuple[int, str]:
 
     t = threading.Thread(target=drain_stderr, daemon=True)
     t.start()
+    try:
+        _show_progress(proc, label, duration)
+        proc.wait()
+    except BaseException:  # Ctrl+C: do not leave ffmpeg writing
+        proc.kill()
+        proc.wait()
+        raise
+    t.join(timeout=5)
+    return proc.returncode, "".join(stderr_lines)
+
+
+def _show_progress(proc: subprocess.Popen, label: str, duration: float) -> None:
+    """Draw the bar from ffmpeg's -progress output until it ends."""
     start = time.monotonic()
     width = 24
     last_draw = 0.0
@@ -407,8 +491,6 @@ def run_ffmpeg(cmd: list[str], label: str, duration: float) -> tuple[int, str]:
         bar = "#" * filled + "-" * (bar_w - filled)
         line = f"   {label} [{bar}]{suffix}"
         print(f"\r{line[: cols - 1]:<{cols - 1}}", end="", flush=True)
-    proc.wait()
-    t.join(timeout=5)
     if duration > 0:
         bar = "#" * width
         line = (
@@ -418,7 +500,6 @@ def run_ffmpeg(cmd: list[str], label: str, duration: float) -> tuple[int, str]:
         )
         cols = shutil.get_terminal_size().columns
         print(f"\r{line[: cols - 1]:<{cols - 1}}")
-    return proc.returncode, "".join(stderr_lines)
 
 
 def measure_loudness(src: Path, stream: dict, duration: float) -> dict | None:
@@ -431,6 +512,7 @@ def measure_loudness(src: Path, stream: dict, duration: float) -> dict | None:
         "ffmpeg",
         "-hide_banner",
         "-nostdin",
+        *audio_decoder(stream),
         "-i",
         str(src),
         "-map",
@@ -475,6 +557,7 @@ def build_cmd(
     x264: bool = False,
 ) -> list[str]:
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-y"]
+    cmd += ["-max_error_rate", MAX_ERROR_RATE]
     if x264 and needs_reencode(main_video):
         # ffmpeg's native AV1 decoder is hwaccel-only and does NOT
         # create a hw device by itself: without -hwaccel it dies
@@ -490,6 +573,8 @@ def build_cmd(
             "-c:v",
             "av1",
         ]
+    if aac and main_audio is not None and main_audio in keep:
+        cmd += audio_decoder(main_audio)
     cmd += ["-i", str(src)]
     for s in keep:
         cmd += ["-map", f"0:{s['index']}"]
@@ -569,7 +654,11 @@ def process(src: Path, args: argparse.Namespace) -> bool:
             print(f"-- skip (exists): {dst}")
             return True
 
-    streams = probe(src)
+    try:
+        streams = probe(src)
+    except (subprocess.CalledProcessError, ValueError):
+        print(f"!! ffprobe cannot read: {src}", file=sys.stderr)
+        return False
     keep, main_audio, main_video = select(streams, remux=args.remux)
     if not keep:
         print(f"!! no usable streams: {src}", file=sys.stderr)
@@ -578,6 +667,12 @@ def process(src: Path, args: argparse.Namespace) -> bool:
     if args.aac and main_audio is not None and aac_encoder() is None:
         print(
             f"!! no aac_at encoder available for {src.name}; -a needs macOS",
+            file=sys.stderr,
+        )
+        return False
+    if args.x264 and needs_reencode(main_video) and video_encoder(main_video) is None:
+        print(
+            f"!! no hevc_videotoolbox encoder available for {src.name}; -x needs macOS",
             file=sys.stderr,
         )
         return False
@@ -592,37 +687,51 @@ def process(src: Path, args: argparse.Namespace) -> bool:
             )
         else:
             print("   measurement failed, single-pass loudnorm (slow)")
-    work = dst
-    if args.in_place and not args.dry_run:
-        fd, tmp = tempfile.mkstemp(
-            dir=src.parent, prefix=f".{src.stem}.tvprep-", suffix=src.suffix
-        )
-        os.close(fd)
-        work = Path(tmp)
-    if args.x264 and needs_reencode(main_video) and video_encoder(main_video) is None:
-        print(
-            f"!! no hevc_videotoolbox encoder available for {src.name}; -x needs macOS",
-            file=sys.stderr,
-        )
-        return False
-    cmd = build_cmd(
-        src,
-        work,
-        keep,
-        main_audio,
-        aac=args.aac,
-        stats=stats,
-        main_video=main_video,
-        x264=args.x264,
-    )
     label = (
         f"{src.name}  (in place)" if args.in_place else f"{src.name}  ->  {dst.name}"
     )
     print(f"{label}   [{describe(keep, main_audio, args.aac, main_video, args.x264)}]")
+
+    def command(output: Path) -> list[str]:
+        return build_cmd(
+            src,
+            output,
+            keep,
+            main_audio,
+            aac=args.aac,
+            stats=stats,
+            main_video=main_video,
+            x264=args.x264,
+        )
+
     if args.dry_run:
-        print("   " + " ".join(cmd))
+        print("   " + " ".join(command(dst)))
         return True
     dst_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(
+        dir=dst_dir, prefix=f".{dst.stem}.tvprep-", suffix=dst.suffix
+    )
+    os.close(fd)
+    work = Path(tmp)
+    try:
+        return encode(src, dst, work, command(work), keep, args, duration, main_video)
+    finally:
+        # Gone already if it was renamed. Otherwise it is incomplete:
+        # ffmpeg failed, or Ctrl+C.
+        work.unlink(missing_ok=True)
+
+
+def encode(
+    src: Path,
+    dst: Path,
+    work: Path,
+    cmd: list[str],
+    keep: list[dict],
+    args: argparse.Namespace,
+    duration: float,
+    main_video: dict | None,
+) -> bool:
+    """Run ffmpeg into `work`, and rename that to `dst` if it is good."""
     label = (
         "pass 2/2 encoding "
         if args.aac
@@ -631,14 +740,38 @@ def process(src: Path, args: argparse.Namespace) -> bool:
         else "remuxing          "
     )
     rc, stderr = run_ffmpeg(cmd, label, duration)
-    if rc != 0:
+    if rc not in (0, ERROR_RATE_EXCEEDED):
         print(f"!! ffmpeg failed ({rc}): {src}", file=sys.stderr)
         print("".join(stderr.splitlines(keepends=True)[-25:]), file=sys.stderr)
-        work.unlink(missing_ok=True)
+        return False
+    try:
+        missing = missing_parts(src, work, keep)
+    except (subprocess.CalledProcessError, ValueError):
+        print(f"!! ffmpeg wrote an unreadable file: {src}", file=sys.stderr)
+        return False
+    if rc == ERROR_RATE_EXCEEDED:
+        missing.append("ffmpeg could not decode all of it")
+    if missing and args.in_place:
+        print(
+            f"!! incomplete result ({', '.join(missing)}), original kept: {src}",
+            file=sys.stderr,
+        )
         return False
     if args.in_place:
         shutil.copymode(src, work)
-        os.replace(work, src)  # atomic, same directory/filesystem
+    else:
+        # mkstemp makes it readable for the owner only.
+        umask = os.umask(0)
+        os.umask(umask)
+        work.chmod(0o666 & ~umask)
+    os.replace(work, dst)  # atomic, same directory/filesystem
+    if missing:
+        print(
+            f"!! incomplete result ({', '.join(missing)}), "
+            f"do not delete the original: {dst}",
+            file=sys.stderr,
+        )
+        return False
     return True
 
 
@@ -690,7 +823,11 @@ def main() -> int:
             print(f"!! {tool} not found in PATH", file=sys.stderr)
             return 2
 
-    ok = all([process(f, args) for f in args.files])
+    try:
+        ok = all([process(f, args) for f in args.files])
+    except KeyboardInterrupt:
+        print("\n!! interrupted, nothing half-finished left behind", file=sys.stderr)
+        return 130
     return 0 if ok else 1
 
 

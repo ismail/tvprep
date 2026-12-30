@@ -33,8 +33,16 @@ Prepare mp4/mkv files for a dumb Samsung TV, using ffmpeg.
 
 Output is `<name>.tv.<ext>` next to the input (or in `-o DIR`), same
 container, inputs untouched, existing outputs skipped unless `--force`.
-With `-i`/`--in-place` the original is replaced instead: encode to a
-temp file in the same directory, atomic swap only on success.
+With `-i`/`--in-place` the original is replaced instead.
+
+Either way, the result is written to a hidden temp file in the output
+directory and gets its name only when it is finished, so Ctrl+C leaves
+nothing that looks complete.
+
+If the result lacks something the input has, because ffmpeg could not
+decode all of it or the input is a half-finished download, tvprep says
+so and exits with 1. With `-i` the original stays; without it, the
+result is kept as well, but do not delete the original.
 
 Requires [uv](https://docs.astral.sh/uv/) and ffmpeg/ffprobe in PATH.
 Runs as a uv script (`#!/usr/bin/env -S uv run --script`, PEP 723

@@ -18,9 +18,13 @@ Three modes (combinable):
       art etc.) are dropped.
 
   -a  AAC mode
-      Re-encode the main audio track to stereo AAC, ~320 kbps VBR,
-      using Apple's aac_at (AudioToolbox) encoder on macOS
-      (-aac_at_mode vbr -q:a 0, which maps to ~320 kbps TVBR).
+      Re-encode the main audio track to stereo AAC at maximum True VBR
+      quality using Apple's aac_at (AudioToolbox) encoder on macOS
+      (-aac_at_mode vbr -q:a 0, AudioToolbox TVBR 127). True VBR
+      targets constant perceptual quality rather than a bitrate target:
+      dialogue-heavy, centre-boosted film/TV audio typically averages
+      ~240-260 kbps (less on band-limited web sources), while still
+      bursting past 320 kbps on wide, complex stereo passages.
       No fallback encoder -- error instead of a slow encode.
       Downmixes to stereo with a simulated "Voice boost": the centre
       (dialogue) channel is weighted up in the downmix, presence EQ
@@ -279,7 +283,9 @@ def video_filter(stream: dict) -> str:
 
 
 def aac_encoder() -> tuple[str, list[str]] | None:
-    """aac_at on macOS (VBR q0 ~= 320 kbps). No native-aac fallback:
+    """aac_at on macOS at max True VBR quality (q0 = TVBR 127;
+    typically ~240-260 kbps on dialogue-heavy film audio, bursting
+    past 320 kbps on wide/complex stereo). No native-aac fallback:
     wrong encoder, error instead."""
     if has_encoder("aac_at"):
         return "aac_at", ["-aac_at_mode", "vbr", "-q:a", "0"]
@@ -674,7 +680,7 @@ def describe(
         if lang(s):
             tag += f"[{lang(s)}]"
         if aac and s is main_audio:
-            tag += "->aac320vbr-stereo-voice"
+            tag += "->aac-vbr-stereo-voice"
         if x264 and s is main_video and needs_reencode(s):
             tag += "->hevc"
         parts.append(tag)
@@ -825,7 +831,7 @@ def main() -> int:
         "-a",
         "--aac",
         action="store_true",
-        help="re-encode main audio to AAC ~320kbps VBR (aac_at)",
+        help="re-encode main audio to AAC max-quality VBR (aac_at)",
     )
     p.add_argument(
         "-x",

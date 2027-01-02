@@ -7,10 +7,14 @@ Prepare mp4/mkv files for a dumb Samsung TV, using ffmpeg.
 - `-r` remux: stream-copy, drop non-English audio/subtitles — unless
   they are the main track (e.g. a Korean movie keeps Korean audio;
   English subtitles stay).
-- `-a` AAC: re-encode the main audio to stereo AAC ~320 kbps VBR
-  using Apple's `aac_at` (AudioToolbox) encoder on macOS
-  (`-aac_at_mode vbr -q:a 0`); no fallback encoder — error instead
-  of a slow encode. Downmixes to stereo with a simulated
+- `-a` AAC: re-encode the main audio to stereo AAC at maximum True VBR
+  quality using Apple's `aac_at` (AudioToolbox) encoder on macOS
+  (`-aac_at_mode vbr -q:a 0`, AudioToolbox TVBR 127); no fallback
+  encoder — error instead of a slow encode. True VBR targets constant
+  perceptual quality rather than a fixed bitrate: dialogue-heavy,
+  centre-boosted film/TV audio typically averages ~240–260 kbps (and
+  less on band-limited web sources), bursting past 320 kbps on wide,
+  complex stereo passages. Downmixes to stereo with a simulated
   "Voice boost": centre/dialogue channel weighted up (x1.6),
   surrounds down (x0.6), presence EQ, compression + dynaudnorm
   (lifts quiet/background dialogue), two-pass loudnorm to
